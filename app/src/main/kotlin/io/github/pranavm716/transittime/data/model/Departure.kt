@@ -22,7 +22,6 @@ data class Departure(
     fun getDisplayTime(
         now: Long,
         displayMode: DisplayMode = DisplayMode.RELATIVE,
-        hybridThresholdMinutes: Int = 60,
         departingWindowMillis: Long = 60_000
-    ): String = getDisplayTime(arrivalTimestamp, departureTimestamp, isOriginStop, isScheduled, now, displayMode, hybridThresholdMinutes, departingWindowMillis)
+    ): String = getDisplayTime(arrivalTimestamp, departureTimestamp, isOriginStop, isScheduled, now, displayMode, departingWindowMillis)
 }

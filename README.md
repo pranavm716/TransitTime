@@ -41,7 +41,7 @@ for filtering by specific headsigns, multiple display modes, and color-coded del
 
 - Tap anywhere below the header (on the departure info) to manually refresh all widgets. All widgets
   will still auto-refresh every 15 minutes.
-- Tap the agency logo or station name to cycle between relative → absolute → hybrid display modes.
+- Tap the agency logo or station name to toggle between relative and absolute display modes.
 - Tap the last refreshed timestamp area to toggle **Go Mode** for that widget.
     - Go Mode will automatically refresh the widget frequently for 20 minutes.
     - This is useful when you are on the way to a station - you can see the status of your bus/train
@@ -109,9 +109,6 @@ transit511.api.key=YOUR_511_KEY
     - Display options
         - Relative - Show the number of minutes until departure (ex. "3min")
         - Absolute - Show the exact departure time (ex. "2:35PM")
-        - Hybrid - Show relative times for departures less than 60min away, else show absolute
-          times. The exact threshold is
-          configurable.
     - Delay information - Color is used to indicate delay status
         - None - All times will display in the same color
         - Flat - Early, on time, and late times each use a distinct color
