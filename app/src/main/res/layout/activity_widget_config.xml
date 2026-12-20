@@ -234,59 +234,6 @@
                     android:paddingStart="32dp"
                     android:paddingBottom="12dp" />
 
-                <RadioButton
-                    android:id="@+id/rbHybrid"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:text="@string/display_hybrid_prefix"
-                    android:textColor="@color/text_radio"
-                    android:paddingVertical="10dp"
-                    android:gravity="center_vertical"
-                    android:buttonTint="@color/radio_button_tint" />
-
-                <LinearLayout
-                    android:id="@+id/llHybridThresholdRow"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="horizontal"
-                    android:gravity="center_vertical"
-                    android:paddingStart="32dp"
-                    android:paddingBottom="12dp">
-
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/display_hybrid_sentence_prefix"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp"
-                        android:paddingEnd="8dp" />
-
-                    <EditText
-                        android:id="@+id/etHybridThreshold"
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:minWidth="52dp"
-                        android:inputType="number"
-                        android:text="@string/default_hybrid_threshold"
-                        android:gravity="center"
-                        android:textColor="@color/text_primary"
-                        android:textSize="12sp"
-                        android:background="@drawable/bg_stop_results"
-                        android:padding="6dp"
-                        android:minHeight="36dp" />
-
-                    <TextView
-                        android:id="@+id/tvHybridSuffix"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:text="@string/display_hybrid_suffix"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp"
-                        android:paddingStart="8dp" />
-
-                </LinearLayout>
-
             </RadioGroup>
 
             <TextView

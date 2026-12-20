@@ -15,7 +15,6 @@ data class WidgetConfig(
     val lastFetchedAt: Long = 0L,
     val lastErrorLabel: String? = null,
     val displayMode: DisplayMode = DisplayMode.RELATIVE,
-    val hybridThresholdMinutes: Int = 60,
     val delayColorMode: DelayColorMode = DelayColorMode.GRADIENT
 ) {
     init {

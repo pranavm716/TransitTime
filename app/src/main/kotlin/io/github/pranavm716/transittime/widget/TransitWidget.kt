@@ -344,7 +344,7 @@ class TransitWidget : AppWidgetProvider() {
 
             val allTimes = grouped.map { departures ->
                 departures.map { departure ->
-                    departure.getDisplayTime(now, config.displayMode, config.hybridThresholdMinutes)
+                    departure.getDisplayTime(now, config.displayMode)
                 }
             }
             val timeFontSizeSp = calcTimeFontSizeSp(context, allTimes, config.maxDepartures)
@@ -667,8 +667,7 @@ class TransitWidget : AppWidgetProvider() {
                         val config = configDao.getConfig(widgetId) ?: return@launch
                         val nextMode = when (config.displayMode) {
                             DisplayMode.RELATIVE -> DisplayMode.ABSOLUTE
-                            DisplayMode.ABSOLUTE -> DisplayMode.HYBRID
-                            DisplayMode.HYBRID -> DisplayMode.RELATIVE
+                            DisplayMode.ABSOLUTE -> DisplayMode.RELATIVE
                         }
                         configDao.upsertConfig(config.copy(displayMode = nextMode))
                         updateWidget(

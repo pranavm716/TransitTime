@@ -18,7 +18,6 @@ import android.widget.EditText
 import android.widget.ExpandableListView
 import android.widget.FrameLayout
 import android.widget.ImageButton
-import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.RadioButton
 import android.widget.RadioGroup
@@ -120,9 +119,6 @@ class TransitWidgetConfig : AppCompatActivity() {
         val btnSave = findViewById<Button>(R.id.btnSave)
         val rbRelative = findViewById<RadioButton>(R.id.rbRelative)
         val rbAbsolute = findViewById<RadioButton>(R.id.rbAbsolute)
-        val rbHybrid = findViewById<RadioButton>(R.id.rbHybrid)
-        val llHybridThresholdRow = findViewById<LinearLayout>(R.id.llHybridThresholdRow)
-        val etHybridThreshold = findViewById<EditText>(R.id.etHybridThreshold)
         val btnMaxDepartures1 = findViewById<Button>(R.id.btnMaxDepartures1)
         val btnMaxDepartures2 = findViewById<Button>(R.id.btnMaxDepartures2)
         val btnMaxDepartures3 = findViewById<Button>(R.id.btnMaxDepartures3)
@@ -154,10 +150,6 @@ class TransitWidgetConfig : AppCompatActivity() {
         }
         findViewById<TextView>(R.id.tvAbsoluteDesc).setOnClickListener {
             rbAbsolute.isChecked = true
-        }
-        llHybridThresholdRow.setOnClickListener { rbHybrid.isChecked = true }
-        etHybridThreshold.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) rbHybrid.isChecked = true
         }
 
         val tvNoDelayDesc = findViewById<TextView>(R.id.tvNoDelayDesc)
@@ -336,10 +328,8 @@ class TransitWidgetConfig : AppCompatActivity() {
                 existingConfig?.let { config ->
                     spinner.setSelection(config.agency.ordinal)
                     selectMaxDeparturesBtn(config.maxDepartures.coerceIn(1, 3))
-                    etHybridThreshold.setText(config.hybridThresholdMinutes.toString())
                     when (config.displayMode) {
                         DisplayMode.ABSOLUTE -> rbAbsolute.isChecked = true
-                        DisplayMode.HYBRID -> rbHybrid.isChecked = true
                         DisplayMode.RELATIVE -> rbRelative.isChecked = true
                     }
                     when (config.delayColorMode) {
@@ -359,7 +349,6 @@ class TransitWidgetConfig : AppCompatActivity() {
 
     private fun saveConfig() {
         val spinner = findViewById<Spinner>(R.id.spinnerAgency)
-        val etHybridThreshold = findViewById<EditText>(R.id.etHybridThreshold)
         val rgDisplayMode = findViewById<RadioGroup>(R.id.rgDisplayMode)
         val rgDelayInfoMode = findViewById<RadioGroup>(R.id.rgDelayInfoMode)
 
@@ -376,24 +365,12 @@ class TransitWidgetConfig : AppCompatActivity() {
 
         val displayMode = when (rgDisplayMode.checkedRadioButtonId) {
             R.id.rbAbsolute -> DisplayMode.ABSOLUTE
-            R.id.rbHybrid -> DisplayMode.HYBRID
             else -> DisplayMode.RELATIVE
         }
-        val hybridThresholdMinutes =
-            etHybridThreshold.text.toString().trim().toIntOrNull() ?: 60
         val delayColorMode = when (rgDelayInfoMode.checkedRadioButtonId) {
             R.id.rbNoDelay -> DelayColorMode.NONE
             R.id.rbFlatDelay -> DelayColorMode.FLAT
             else -> DelayColorMode.GRADIENT
-        }
-
-        if (displayMode == DisplayMode.HYBRID && hybridThresholdMinutes !in 1..1440) {
-            Toast.makeText(
-                this,
-                "Hybrid threshold must be between 1 and 1440 minutes",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
         }
 
         val allRouteHeadsigns = currentRoutes
@@ -417,7 +394,6 @@ class TransitWidgetConfig : AppCompatActivity() {
                 filteredHeadsigns = filtered,
                 maxDepartures = maxDepartures,
                 displayMode = displayMode,
-                hybridThresholdMinutes = hybridThresholdMinutes,
                 delayColorMode = delayColorMode,
                 lastFetchedAt = if (oldStopId == stopId) prevConfig.lastFetchedAt else 0L
             )

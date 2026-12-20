@@ -38,8 +38,7 @@ fun buildSnapshot(
                     isOriginStop = dep.isOriginStop,
                     isScheduled = dep.isScheduled,
                     now = fetchedAt,
-                    displayMode = config.displayMode,
-                    hybridThresholdMinutes = config.hybridThresholdMinutes
+                    displayMode = config.displayMode
                 )
             },
             delayColors = deps.map { dep ->

@@ -12,7 +12,6 @@ fun getDisplayTime(
     isScheduled: Boolean,
     now: Long,
     displayMode: DisplayMode = DisplayMode.RELATIVE,
-    hybridThresholdMinutes: Int = 60,
     departingWindowMillis: Long = 60_000
 ): String {
     val millisToArrival = arrivalTimestamp?.minus(now)
@@ -47,6 +46,5 @@ fun getDisplayTime(
     return when (displayMode) {
         DisplayMode.RELATIVE -> relativeTime
         DisplayMode.ABSOLUTE -> absoluteTime
-        DisplayMode.HYBRID -> if (minutes < hybridThresholdMinutes) relativeTime else absoluteTime
     }
 }
