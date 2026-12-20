@@ -51,12 +51,13 @@ object GoModeNotificationRenderer {
             Color.rgb(r, g, if (b < 255) b + 1 else b - 1)
         } else baseColor
 
+        // Only the time: the system scrolls longer text in the chip, which hides the time.
         val shortText = if (snapshot.errorLabel != null) {
             "Error • ${snapshot.errorLabel}"
         } else if (soonestRow == null) {
             "No departures"
         } else {
-            "$displayTime • $headsign"
+            displayTime
         }
         val contentTitle = snapshot.stopName
         val contentText = when {
