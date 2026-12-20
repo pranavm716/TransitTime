@@ -1,17 +1,14 @@
 package io.github.pranavm716.transittime.gomode
 
-import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.view.View
 import io.github.pranavm716.transittime.R
-import io.github.pranavm716.transittime.widget.TransitWidget
 
 interface GoModeStrategy {
     val isGoModeActive: Boolean
     val dotVisibility: Int
     val refreshIconVisibility: Int
     fun getFreshnessColor(context: Context, hasError: Boolean): Int
-    fun startAnimation(context: Context, manager: AppWidgetManager, widgetId: Int, hasError: Boolean = false)
 }
 
 class InactiveStrategy : GoModeStrategy {
@@ -26,10 +23,6 @@ class InactiveStrategy : GoModeStrategy {
             context.getColor(R.color.widget_color_secondary)
         }
     }
-
-    override fun startAnimation(context: Context, manager: AppWidgetManager, widgetId: Int, hasError: Boolean) {
-        TransitWidget.animateRefreshIcon(context, manager, widgetId, hasError)
-    }
 }
 
 class ActiveStrategy : GoModeStrategy {
@@ -43,9 +36,5 @@ class ActiveStrategy : GoModeStrategy {
         } else {
             context.getColor(R.color.accent_color)
         }
-    }
-
-    override fun startAnimation(context: Context, manager: AppWidgetManager, widgetId: Int, hasError: Boolean) {
-        TransitWidget.animateGoModeDot(context, manager, widgetId, hasError)
     }
 }

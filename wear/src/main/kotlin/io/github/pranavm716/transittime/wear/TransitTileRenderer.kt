@@ -1,6 +1,7 @@
 package io.github.pranavm716.transittime.wear
 
 import android.content.Context
+import android.provider.Settings
 import androidx.wear.protolayout.ActionBuilders
 import androidx.wear.protolayout.ColorBuilders
 import androidx.wear.protolayout.DeviceParametersBuilders
@@ -20,11 +21,17 @@ import io.github.pranavm716.transittime.model.TileSnapshot
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ProtoLayoutExperimental::class)
 object TransitTileRenderer {
 
     const val RESOURCES_VERSION = "1"
+
+    /** One spin of the refresh icon, or one pulse of the Go Mode dot. */
+    private const val CYCLE_MS = 480L
+    private const val CYCLES_PER_BURST = 2
+    private val burstCount = AtomicInteger()
 
     // Colors matching :app colors.xml
     private val COLOR_BG = 0xFF000000.toInt()
@@ -40,11 +47,11 @@ object TransitTileRenderer {
         deviceConfiguration: DeviceParametersBuilders.DeviceParameters,
         snapshot: TileSnapshot,
         totalStops: Int,
-        isRefreshing: Boolean,
+        animate: Boolean,
         goModeActive: Boolean
     ): TileBuilders.Tile {
         val root = if (totalStops == 0) buildNoStopsLayout() else buildRoot(
-            context, deviceConfiguration, snapshot, isRefreshing, goModeActive
+            context, deviceConfiguration, snapshot, animate, goModeActive
         )
         return TileBuilders.Tile.Builder()
             .setResourcesVersion(RESOURCES_VERSION)
@@ -104,7 +111,7 @@ object TransitTileRenderer {
         context: Context,
         device: DeviceParametersBuilders.DeviceParameters,
         snapshot: TileSnapshot,
-        isRefreshing: Boolean,
+        animate: Boolean,
         goModeActive: Boolean
     ): LayoutElementBuilders.LayoutElement =
         LayoutElementBuilders.Box.Builder()
@@ -128,7 +135,7 @@ object TransitTileRenderer {
                     .setHorizontalAlignment(LayoutElementBuilders.HORIZONTAL_ALIGN_CENTER)
                     .addContent(buildHeader(context, device, snapshot))
                     .addContent(buildContent(context, device, snapshot))
-                    .addContent(buildFooter(context, device, snapshot, isRefreshing, goModeActive))
+                    .addContent(buildFooter(context, device, snapshot, animate, goModeActive))
                     .build()
             )
             .build()
@@ -465,7 +472,7 @@ object TransitTileRenderer {
         context: Context,
         device: DeviceParametersBuilders.DeviceParameters,
         snapshot: TileSnapshot,
-        isRefreshing: Boolean,
+        animate: Boolean,
         goModeActive: Boolean
     ): LayoutElementBuilders.LayoutElement {
         val timestamp = if (snapshot.fetchedAt > 0L)
@@ -480,38 +487,9 @@ object TransitTileRenderer {
 
         val iconId = if (goModeActive) "ic_go_mode_dot" else "ic_refresh"
 
-        val transformation = ModifiersBuilders.Transformation.Builder()
-        if (isRefreshing) {
-            if (goModeActive) {
-                val pulseSpec = AnimationParameterBuilders.AnimationSpec.Builder()
-                    .setAnimationParameters(
-                        AnimationParameterBuilders.AnimationParameters.Builder()
-                            .setDurationMillis(480)
-                            .build()
-                    )
-                    .setRepeatable(AnimationParameterBuilders.Repeatable.INFINITE_REPEATABLE_WITH_REVERSE)
-                    .build()
-                val scale = TypeBuilders.FloatProp.Builder()
-                    .setValue(1f)
-                    .setDynamicValue(DynamicBuilders.DynamicFloat.animate(1f, 1.5f, pulseSpec))
-                    .build()
-                transformation.setScaleX(scale).setScaleY(scale)
-            } else {
-                val spinSpec = AnimationParameterBuilders.AnimationSpec.Builder()
-                    .setAnimationParameters(
-                        AnimationParameterBuilders.AnimationParameters.Builder()
-                            .setDurationMillis(480)
-                            .build()
-                    )
-                    .setRepeatable(AnimationParameterBuilders.Repeatable.INFINITE_REPEATABLE_WITH_RESTART)
-                    .build()
-                val rotation = DimensionBuilders.DegreesProp.Builder()
-                    .setValue(0f)
-                    .setDynamicValue(DynamicBuilders.DynamicFloat.animate(0f, 360f, spinSpec))
-                    .build()
-                transformation.setRotation(rotation)
-            }
-        }
+        val transformation =
+            if (animate) burstTransformation(context, goModeActive)
+            else ModifiersBuilders.Transformation.Builder().build()
 
         return LayoutElementBuilders.Box.Builder()
             .setWidth(DimensionBuilders.expand())
@@ -545,7 +523,7 @@ object TransitTileRenderer {
                             .setContentScaleMode(LayoutElementBuilders.CONTENT_SCALE_MODE_FIT)
                             .setModifiers(
                                 ModifiersBuilders.Modifiers.Builder()
-                                    .setTransformation(transformation.build())
+                                    .setTransformation(transformation)
                                     .build()
                             )
                             .build()
@@ -554,6 +532,66 @@ object TransitTileRenderer {
             )
             .build()
     }
+
+    // ── Refresh animation ────────────────────────────────────────────────────
+
+    /** How long a burst takes on screen, or 0 if the user has turned animations off. */
+    fun burstMillis(context: Context): Long =
+        if (animatorScale(context) > 0f) CYCLE_MS * CYCLES_PER_BURST else 0L
+
+    /** Always finite and always ends on the resting pose, so it can't stick or need cleaning up. */
+    private fun burstTransformation(
+        context: Context,
+        goModeActive: Boolean
+    ): ModifiersBuilders.Transformation {
+        // Tile animations follow the system's animation speed, so cancel it out.
+        val scale = animatorScale(context).takeIf { it > 0f } ?: 1f
+        fun spec(millis: Long) = AnimationParameterBuilders.AnimationSpec.Builder()
+            .setAnimationParameters(
+                AnimationParameterBuilders.AnimationParameters.Builder()
+                    .setDurationMillis((millis / scale).toLong())
+                    .build()
+            )
+
+        // The watch ignores a layout identical to the one it is showing, so two bursts in a row
+        // must differ. These differences can't be seen.
+        val odd = burstCount.getAndIncrement() % 2
+
+        val builder = ModifiersBuilders.Transformation.Builder()
+        if (goModeActive) {
+            // Each pulse is two iterations: out, then back.
+            val pulses = AnimationParameterBuilders.Repeatable.Builder()
+                .setIterations(CYCLES_PER_BURST * 2)
+                .setRepeatMode(AnimationParameterBuilders.REPEAT_MODE_REVERSE)
+                .build()
+            val size = TypeBuilders.FloatProp.Builder(1f)
+                .setDynamicValue(
+                    DynamicBuilders.DynamicFloat.animate(
+                        1f, 1.5f + odd * 0.001f, spec(CYCLE_MS / 2).setRepeatable(pulses).build()
+                    )
+                )
+                .build()
+            builder.setScaleX(size).setScaleY(size)
+        } else {
+            builder.setRotation(
+                DimensionBuilders.DegreesProp.Builder(0f)
+                    .setDynamicValue(
+                        DynamicBuilders.DynamicFloat.animate(
+                            360f * odd,
+                            360f * (odd + CYCLES_PER_BURST),
+                            spec(CYCLE_MS * CYCLES_PER_BURST).build()
+                        )
+                    )
+                    .build()
+            )
+        }
+        return builder.build()
+    }
+
+    /** Read from settings because ValueAnimator's copy can be stale in a process with no window. */
+    private fun animatorScale(context: Context): Float = Settings.Global.getFloat(
+        context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f
+    )
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 

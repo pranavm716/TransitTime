@@ -63,4 +63,5 @@ dependencies {
     implementation(libs.androidx.wear.compose.material)
     implementation(libs.androidx.activity.compose)
     implementation(project(":shared"))
+    testImplementation(libs.junit)
 }

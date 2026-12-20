@@ -71,4 +71,6 @@ dependencies {
     implementation(libs.androidx.appcompat)
     implementation(libs.play.services.wearable)
     implementation(project(":shared"))
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

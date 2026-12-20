@@ -64,13 +64,17 @@ class GoModeManager(context: Context) {
         goModeWidgetId = widgetId
         goModeExpiresAt = System.currentTimeMillis() + GO_MODE_DURATION_MS
 
+        TransitWidget.animator(appContext).playOnce(widgetId)
+
+        // Fetches now, then keeps rescheduling itself while Go Mode is active. It has its own work
+        // name so that it neither cancels a manual refresh nor gets dropped because of one.
         val workManager = WorkManager.getInstance(appContext)
         workManager.enqueueUniqueWork(
             TransitWidget.GO_MODE_FETCH_WORK_NAME,
             ExistingWorkPolicy.REPLACE,
             OneTimeWorkRequestBuilder<FetchWorker>()
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .setInputData(workDataOf(FetchWorker.KEY_GO_MODE_ONLY to true))
-                .setInitialDelay(GO_MODE_INTERVAL_MS, TimeUnit.MILLISECONDS)
                 .build(),
         )
         workManager.enqueueUniqueWork(
@@ -79,16 +83,6 @@ class GoModeManager(context: Context) {
             OneTimeWorkRequestBuilder<FetchWorker>()
                 .setInitialDelay(GO_MODE_DURATION_MS, TimeUnit.MILLISECONDS)
                 .build(),
-        )
-
-        val request = OneTimeWorkRequestBuilder<FetchWorker>()
-            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
-            .setInputData(workDataOf(FetchWorker.KEY_GO_MODE_ONLY to true))
-            .build()
-        workManager.enqueueUniqueWork(
-            TransitApplication.FETCH_WORK_NAME_MANUAL,
-            ExistingWorkPolicy.REPLACE,
-            request
         )
     }
 
@@ -100,11 +94,11 @@ class GoModeManager(context: Context) {
         workManager.cancelUniqueWork(TransitWidget.GO_MODE_FETCH_WORK_NAME)
         workManager.cancelUniqueWork(TransitWidget.GO_MODE_EXPIRY_WORK_NAME)
 
-        TransitWidget.triggerFetch(appContext)
+        TransitWidget.triggerFetchAfterChange(appContext)
 
         GoModeNotificationService.update(appContext)
 
-        // Flip widget styles immediately without re-rendering or network calls.
+        // Flip widget styles immediately without waiting for the network.
         val manager = AppWidgetManager.getInstance(appContext)
         val ids = manager.getAppWidgetIds(ComponentName(appContext, TransitWidget::class.java))
 
@@ -114,11 +108,7 @@ class GoModeManager(context: Context) {
                 val db = TransitDatabase.getInstance(appContext)
                 val allConfigs = db.widgetConfigDao().getAllConfigs()
 
-                // Update phone widgets immediately with correct error state colors
-                for (id in ids) {
-                    val hasError = allConfigs.find { it.widgetId == id }?.lastErrorLabel != null
-                    TransitWidget.updateGoModeStyle(appContext, manager, id, false, hasError)
-                }
+                for (id in ids) TransitWidget.animator(appContext).redraw(id)
 
                 val configs = allConfigs.groupBy { it.stopId }.map { (_, list) -> list.first() }
                 val pusher = TileSnapshotPusher(appContext)
@@ -150,13 +140,12 @@ class GoModeManager(context: Context) {
             deactivate()
         } else {
             val prevWidgetId = goModeWidgetId
-            val manager = AppWidgetManager.getInstance(appContext)
-            TransitWidget.updateGoModeStyle(appContext, manager, prevWidgetId, active = false)
             activate(widgetId)
             focusWatchOnWidget(widgetId)
             // Clear the old widget's watch snapshot so its tile loses the green dot and the
             // watch pill stops showing its departure.
             CoroutineScope(Dispatchers.IO).launch {
+                TransitWidget.animator(appContext).redraw(prevWidgetId)
                 try {
                     val db = TransitDatabase.getInstance(appContext)
                     val prevConfig = db.widgetConfigDao().getConfig(prevWidgetId) ?: return@launch

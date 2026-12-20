@@ -1,6 +1,5 @@
 package io.github.pranavm716.transittime.wear
 
-import android.util.Log
 import androidx.concurrent.futures.CallbackToFutureAdapter
 import androidx.wear.tiles.RequestBuilders
 import androidx.wear.tiles.TileBuilders
@@ -8,26 +7,18 @@ import androidx.wear.tiles.TileService
 import com.google.common.util.concurrent.ListenableFuture
 import io.github.pranavm716.transittime.data.model.Agency
 import io.github.pranavm716.transittime.model.TileSnapshot
-import com.google.android.gms.wearable.Wearable
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.tasks.await
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 
 class TransitTileService : TileService() {
-
-    private val serviceJob = Job()
-    private val serviceScope = CoroutineScope(Dispatchers.IO + serviceJob)
 
     override fun onTileRequest(
         requestParams: RequestBuilders.TileRequest
     ): ListenableFuture<TileBuilders.Tile> = CallbackToFutureAdapter.getFuture { completer ->
-        serviceScope.launch {
+        TileActions.scope.launch {
             try {
-                val tile = tileRequestInternal(requestParams)
-                completer.set(tile)
+                tileRequestInternal(requestParams) { completer.set(it) }
             } catch (e: Exception) {
                 completer.setException(e)
             }
@@ -36,13 +27,14 @@ class TransitTileService : TileService() {
     }
 
     private suspend fun tileRequestInternal(
-        requestParams: RequestBuilders.TileRequest
-    ): TileBuilders.Tile = withContext(Dispatchers.IO) {
-        val cache = WearLocalCache(this@TransitTileService)
+        requestParams: RequestBuilders.TileRequest,
+        reply: (TileBuilders.Tile) -> Unit
+    ) {
+        val cache = WearLocalCache(this)
         // Use cache directly — WearDataListenerService keeps it fresh whenever the phone pushes
         // new data. Only fall back to the Data Layer if the cache is empty (first launch).
         val stopIds = cache.getStopIds().ifEmpty {
-            WearDataLayerReader.readStopIds(this@TransitTileService, cache)
+            WearDataLayerReader.readStopIds(this, cache)
         }
         val lastClickableId = requestParams.currentState.lastClickableId
         val savedIndex = cache.getCurrentIndex().coerceIn(0, (stopIds.size - 1).coerceAtLeast(0))
@@ -53,19 +45,61 @@ class TransitTileService : TileService() {
         val stopId = stopIds.getOrNull(currentIndex)
         stopId?.let { cache.saveCurrentStopId(it) }
 
-        if (lastClickableId == "refresh" && stopId != null) {
-            performRefresh(stopId, cache)
-        } else if (lastClickableId == "go_mode" && stopId != null) {
-            performGoModeToggle(stopId, cache)
+        val action = when (lastClickableId) {
+            "refresh" -> TileActions.REFRESH
+            "go_mode" -> TileActions.TOGGLE_GO_MODE
+            else -> null
+        }
+        if (action != null && stopId != null) {
+            TileActions.apply(action, stopId, cache)
+            // Separate from this reply, so a slow connection to the phone never delays it.
+            TileActions.scope.launch {
+                TileActions.sendToPhone(applicationContext, action, stopId)
+            }
         }
 
-        val localIsRefreshing = stopId?.let { cache.getRefreshingStartTime(it) > 0 } ?: false
-
-        val snapshot: TileSnapshot? = if (stopId != null) {
-            // Same cache-first logic: skip the Data Layer IPC if the snapshot is already cached.
-            cache.getSnapshot(stopId) ?: WearDataLayerReader.readSnapshot(this@TransitTileService, stopId, cache)
+        // Same cache-first logic: skip the Data Layer IPC if the snapshot is already cached.
+        val uncached: TileSnapshot? = if (stopId != null && cache.getSnapshot(stopId) == null) {
+            WearDataLayerReader.readSnapshot(this, stopId, cache)
         } else null
 
+        val burst = TileActions.burst
+        val burstMs = TransitTileRenderer.burstMillis(this)
+        while (true) {
+            val answer = TileActions.replyLock.withLock {
+                burst.answer(stopId.orEmpty(), burstMs).also {
+                    if (it !is RefreshBurst.Answer.Hold) {
+                        val animate = it is RefreshBurst.Answer.Animate
+                        val snapshot = stopId?.let(cache::getSnapshot) ?: uncached
+                        reply(buildTile(requestParams, cache, stopIds, stopId, snapshot, animate))
+                        if (animate) burst.onLayoutSent(stopId.orEmpty())
+                    }
+                }
+            }
+            when (answer) {
+                is RefreshBurst.Answer.Hold -> delay(answer.millis)
+                RefreshBurst.Answer.Static -> return
+                RefreshBurst.Answer.Animate -> break
+            }
+        }
+
+        // Replace the animated layout once it has played, or the watch could replay it when the
+        // user next swipes to this tile. Skipped if another layout is on its way: the watch limits
+        // how often tiles update, and a tap can get lost while an update is waiting.
+        delay(burstMs + RefreshBurst.MARGIN_MS)
+        if (burst.needsRest()) {
+            getUpdater(applicationContext).requestUpdate(TransitTileService::class.java)
+        }
+    }
+
+    private fun buildTile(
+        requestParams: RequestBuilders.TileRequest,
+        cache: WearLocalCache,
+        stopIds: List<String>,
+        stopId: String?,
+        snapshot: TileSnapshot?,
+        animate: Boolean
+    ): TileBuilders.Tile {
         val effectiveSnapshot = snapshot ?: TileSnapshot(
             stopId = stopId ?: "",
             stopName = if (stopIds.isEmpty()) "No stops configured" else "Loading…",
@@ -76,17 +110,13 @@ class TransitTileService : TileService() {
             goModeExpiresAt = 0L,
             rows = emptyList()
         )
-
-        val isRefreshing = localIsRefreshing || (effectiveSnapshot.isRefreshing == true)
-        val effectiveGoModeActive = cache.getLocalGoModeOverride() ?: effectiveSnapshot.goModeActive
-
-        TransitTileRenderer.renderTile(
-            context = this@TransitTileService,
+        return TransitTileRenderer.renderTile(
+            context = this,
             deviceConfiguration = requestParams.deviceConfiguration,
             snapshot = effectiveSnapshot,
             totalStops = stopIds.size,
-            isRefreshing = isRefreshing,
-            goModeActive = effectiveGoModeActive
+            animate = animate,
+            goModeActive = cache.getLocalGoModeOverride() ?: effectiveSnapshot.goModeActive
         )
     }
 
@@ -95,6 +125,7 @@ class TransitTileService : TileService() {
         requestParams: RequestBuilders.ResourcesRequest
     ): ListenableFuture<androidx.wear.tiles.ResourceBuilders.Resources> =
         CallbackToFutureAdapter.getFuture { completer ->
+            TileActions.burst.onImagesSent()
             completer.set(
                 androidx.wear.tiles.ResourceBuilders.Resources.Builder()
                     .setVersion(TransitTileRenderer.RESOURCES_VERSION)
@@ -116,47 +147,4 @@ class TransitTileService : TileService() {
                     .build()
             )
             .build()
-
-    private suspend fun performRefresh(stopId: String, cache: WearLocalCache) {
-        val localOverride = cache.getLocalGoModeOverride()
-        val snapshot = cache.getSnapshot(stopId)
-        val effectiveGoModeActive = localOverride ?: (snapshot?.goModeActive ?: false)
-        if (!effectiveGoModeActive) {
-            cache.setRefreshing(stopId, true)
-        }
-        sendMessageToPhone("/action/refresh", null)
-    }
-
-    private suspend fun performGoModeToggle(stopId: String, cache: WearLocalCache) {
-        val localOverride = cache.getLocalGoModeOverride()
-        val snapshot = cache.getSnapshot(stopId)
-        val effectiveGoModeActive = localOverride ?: (snapshot?.goModeActive ?: false)
-        if (!effectiveGoModeActive) {
-            cache.setLocalGoModeOverride(true)
-            cache.setRefreshing(stopId, true)
-        } else {
-            cache.setLocalGoModeOverride(false)
-            cache.setRefreshing(stopId, false)
-        }
-        sendMessageToPhone("/action/go_mode_toggle", stopId.toByteArray(Charsets.UTF_8))
-    }
-
-    private suspend fun sendMessageToPhone(path: String, payload: ByteArray?) {
-        try {
-            val nodes = Wearable.getNodeClient(this@TransitTileService).connectedNodes.await()
-            val phone = nodes.firstOrNull()
-            if (phone != null) {
-                Wearable.getMessageClient(this@TransitTileService)
-                    .sendMessage(phone.id, path, payload)
-                    .await()
-            }
-        } catch (e: Exception) {
-            Log.e("TransitTile", "Error sending message to phone", e)
-        }
-    }
-
-    override fun onDestroy() {
-        super.onDestroy()
-        serviceJob.cancel()
-    }
 }
