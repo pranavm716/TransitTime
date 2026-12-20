@@ -451,12 +451,8 @@ class TransitWidgetConfig : AppCompatActivity() {
             }
 
             withContext(Dispatchers.Main) {
-                TransitWidget.updateWidget(
-                    applicationContext,
-                    AppWidgetManager.getInstance(applicationContext),
-                    widgetId
-                )
-                TransitWidget.triggerFetch(applicationContext)
+                TransitWidget.animator(applicationContext).redraw(widgetId)
+                TransitWidget.triggerFetchAfterChange(applicationContext)
                 val resultIntent = Intent().apply {
                     putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, widgetId)
                 }

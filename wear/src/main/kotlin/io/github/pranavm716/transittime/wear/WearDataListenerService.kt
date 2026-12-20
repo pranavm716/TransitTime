@@ -8,23 +8,8 @@ import com.google.android.gms.wearable.DataMapItem
 import com.google.android.gms.wearable.WearableListenerService
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
-
-private const val MIN_ANIM_DURATION_MS = 480L
 
 class WearDataListenerService : WearableListenerService() {
-
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-
-    override fun onDestroy() {
-        (scope.coroutineContext[Job] as? Job)?.cancel()
-        super.onDestroy()
-    }
 
     override fun onDataChanged(dataEvents: DataEventBuffer) {
         val cache = WearLocalCache(this)
@@ -46,7 +31,15 @@ class WearDataListenerService : WearableListenerService() {
                                     io.github.pranavm716.transittime.model.TileSnapshot::class.java
                                 )
                                 val pushedAt = dataMap.getLong("pushedAt")
+                                val previousFetch = cache.getSnapshot(stopId)?.fetchedAt ?: 0L
                                 cache.saveSnapshot(snapshot, pushedAt)
+                                if (isFetchResult) {
+                                    TileActions.burst.onResult(
+                                        stopId, isNewData = snapshot.fetchedAt > previousFetch
+                                    )
+                                } else if (dataMap.getBoolean("isRefreshing", false)) {
+                                    TileActions.burst.onRefreshStarted(stopId)
+                                }
                                 val localOverride = cache.getLocalGoModeOverride()
                                 if (localOverride != null) {
                                     val currentStopId = cache.getCurrentStopId()
@@ -59,21 +52,6 @@ class WearDataListenerService : WearableListenerService() {
                             }
                         }
 
-                        if (isFetchResult) {
-                            val startTime = cache.getRefreshingStartTime(stopId)
-                            scope.launch {
-                                val elapsed = System.currentTimeMillis() - startTime
-                                if (startTime > 0 && elapsed < MIN_ANIM_DURATION_MS) {
-                                    delay(MIN_ANIM_DURATION_MS - elapsed)
-                                }
-                                cache.setRefreshing(stopId, false)
-                                TileService.getUpdater(this@WearDataListenerService)
-                                    .requestUpdate(TransitTileService::class.java)
-                                GoModeNotificationService.update(this@WearDataListenerService)
-                            }
-                        } else if (dataMap.getBoolean("isRefreshing", false)) {
-                            cache.setRefreshing(stopId, true)
-                        }
                         shouldRefresh = true
                     }
 

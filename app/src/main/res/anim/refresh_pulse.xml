@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One Go Mode cycle. Keep the duration in step with RefreshAnimator.CYCLE_MS. -->
+<scale xmlns:android="http://schemas.android.com/apk/res/android"
+    android:duration="480"
+    android:fromXScale="1"
+    android:fromYScale="1"
+    android:interpolator="@anim/refresh_pulse_interpolator"
+    android:pivotX="50%"
+    android:pivotY="50%"
+    android:toXScale="1.5"
+    android:toYScale="1.5" />

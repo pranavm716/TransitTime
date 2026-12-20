@@ -2,6 +2,7 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/widgetRoot"
+    android:clipChildren="false"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:orientation="vertical"
@@ -10,6 +11,7 @@
     <!-- Header row -->
     <LinearLayout
         android:id="@+id/llHeader"
+        android:clipChildren="false"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="horizontal">
@@ -51,6 +53,7 @@
 
         <LinearLayout
             android:id="@+id/llRefresh"
+            android:clipChildren="false"
             android:layout_width="wrap_content"
             android:layout_height="match_parent"
             android:orientation="horizontal"
@@ -71,23 +74,38 @@
                 android:textSize="@dimen/widget_freshness_text_size"
                 android:layout_marginEnd="@dimen/widget_freshness_text_margin_end" />
 
-            <ImageView
-                android:id="@+id/ivGoModeDot"
+            <!-- Each flipper holds one icon. Re-showing it plays one refresh cycle. -->
+            <ViewFlipper
+                android:id="@+id/vfGoModeDot"
                 android:layout_width="@dimen/widget_freshness_icon_size"
                 android:layout_height="@dimen/widget_freshness_icon_size"
                 android:layout_gravity="center_vertical"
                 android:layout_marginEnd="@dimen/widget_freshness_icon_margin_end"
-                android:src="@drawable/ic_go_mode_dot"
-                android:visibility="gone" />
+                android:clipChildren="false"
+                android:inAnimation="@anim/refresh_pulse"
+                android:visibility="gone">
 
-            <ImageView
-                android:id="@+id/ivRefreshIcon"
+                <ImageView
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:src="@drawable/ic_go_mode_dot" />
+            </ViewFlipper>
+
+            <ViewFlipper
+                android:id="@+id/vfRefreshIcon"
                 android:layout_width="@dimen/widget_freshness_icon_size"
                 android:layout_height="@dimen/widget_freshness_icon_size"
                 android:layout_gravity="center_vertical"
                 android:layout_marginEnd="@dimen/widget_freshness_icon_margin_end"
-                android:src="@drawable/ic_refresh"
-                app:tint="@color/widget_color_secondary" />
+                android:clipChildren="false"
+                android:inAnimation="@anim/refresh_spin">
+
+                <ImageView
+                    android:layout_width="match_parent"
+                    android:layout_height="match_parent"
+                    android:src="@drawable/ic_refresh"
+                    app:tint="@color/widget_color_secondary" />
+            </ViewFlipper>
 
         </LinearLayout>
 

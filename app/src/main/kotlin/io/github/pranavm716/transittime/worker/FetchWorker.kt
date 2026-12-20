@@ -10,8 +10,6 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import io.github.pranavm716.transittime.GoModeManager
-import io.github.pranavm716.transittime.RefreshManager
-import io.github.pranavm716.transittime.model.RefreshState
 import io.github.pranavm716.transittime.data.db.TransitDatabase
 import io.github.pranavm716.transittime.data.model.WidgetConfig
 import io.github.pranavm716.transittime.service.GoModeNotificationService
@@ -20,6 +18,9 @@ import io.github.pranavm716.transittime.transit.TransitError
 import io.github.pranavm716.transittime.wear.TileSnapshotPusher
 import io.github.pranavm716.transittime.wear.buildSnapshot
 import io.github.pranavm716.transittime.widget.TransitWidget
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.awaitAll
 import java.util.concurrent.TimeUnit
 
 class FetchWorker(
@@ -42,8 +43,6 @@ class FetchWorker(
         ).toSet()
 
         val goModeManager = GoModeManager(context)
-        val refreshManager = RefreshManager.getInstance(context)
-        refreshManager.updateState(RefreshState.INITIATED)
 
         val isGoModeOnly = inputData.getBoolean(KEY_GO_MODE_ONLY, false)
         val activeGoModeWidgetId = goModeManager.goModeWidgetId
@@ -58,18 +57,6 @@ class FetchWorker(
             allConfigs.find { it.widgetId == activeGoModeWidgetId }?.stopId
         } else null
 
-        // Animate only the widgets relevant to this fetch type
-        val widgetIdsToAnimate = activeIds.filter { id ->
-            if (isGoModeOnly) id == activeGoModeWidgetId
-            else goModeStopId == null || allConfigs.find { it.widgetId == id }?.stopId != goModeStopId
-        }
-        for (id in widgetIdsToAnimate) {
-            if (isStopped) return Result.retry()
-            val hasError = allConfigs.find { it.widgetId == id }?.lastErrorLabel != null
-            goModeManager.getStrategyForWidget(id).startAnimation(context, manager, id, hasError)
-        }
-
-        refreshManager.updateState(RefreshState.FETCHING)
         val now = System.currentTimeMillis()
 
         val staleConfigs = allConfigs.filter {
@@ -94,7 +81,7 @@ class FetchWorker(
 
         val configs = configDao.getAllConfigs().let { all ->
             when {
-                isGoModeOnly && goModeStopId != null -> all.filter { it.stopId == goModeStopId }
+                isGoModeOnly -> all.filter { it.stopId == goModeStopId }
                 goModeStopId != null -> all.filter { it.stopId != goModeStopId }
                 else -> all
             }
@@ -127,128 +114,146 @@ class FetchWorker(
             }
         }
 
-        for (config in getDeduplicatedConfigs(configs)) {
-            if (isStopped) break
-            try {
-                val deps = departureDao.getDeparturesForStop(config.stopId)
-                val isGlobalActive = goModeManager.isGoModeActive
-                val isTarget = isGlobalActive && config.widgetId == activeGoModeWidgetId
-                val loading = buildSnapshot(
-                    config = config,
-                    departures = deps,
-                    goModeActive = isTarget,
-                    goModeExpiresAt = goModeManager.goModeExpiresAt,
-                    isRefreshing = true,
-                    goModeTarget = isTarget
-                )
-                pusher.pushSnapshot(loading)
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
+        // Animate exactly the widgets this run fetches. Each one finishes its current cycle and then
+        // shows the new data, even if this run fails or is cancelled.
+        val animator = TransitWidget.animator(context)
+        val animating = configs.map { it.widgetId }.filter { it in activeIds }.toMutableSet()
+        val settling = mutableListOf<Deferred<Unit>>()
+        fun settle(widgetId: Int) {
+            if (animating.remove(widgetId)) settling += animator.end(widgetId)
         }
+        animating.forEach { animator.begin(it) }
+        try {
+            for (config in getDeduplicatedConfigs(configs)) {
+                if (isStopped) break
+                try {
+                    val deps = departureDao.getDeparturesForStop(config.stopId)
+                    val isGlobalActive = goModeManager.isGoModeActive
+                    val isTarget = isGlobalActive && config.widgetId == activeGoModeWidgetId
+                    val loading = buildSnapshot(
+                        config = config,
+                        departures = deps,
+                        goModeActive = isTarget,
+                        goModeExpiresAt = goModeManager.goModeExpiresAt,
+                        isRefreshing = true,
+                        goModeTarget = isTarget
+                    )
+                    pusher.pushSnapshot(loading)
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
 
-        configs.groupBy { it.agency }.forEach { (agency, agencyConfigs) ->
-            if (isStopped) return@forEach
-            val handler = AgencyRegistry.get(agency)
-            try {
-                handler.loadStaticData(context)
-                val stopIds = agencyConfigs.map { it.stopId }.toSet()
-                val result = handler.fetchDepartures(stopIds, fetchedAt)
-                val departuresByStop = result.departures.groupBy { it.stopId }
+            configs.groupBy { it.agency }.forEach { (agency, agencyConfigs) ->
+                if (isStopped) return@forEach
+                val handler = AgencyRegistry.get(agency)
+                try {
+                    handler.loadStaticData(context)
+                    val stopIds = agencyConfigs.map { it.stopId }.toSet()
+                    val result = handler.fetchDepartures(stopIds, fetchedAt)
+                    val departuresByStop = result.departures.groupBy { it.stopId }
 
-                for (stopId in stopIds) {
-                    if (isStopped) break
-                    if (stopId in result.stopErrors) continue
-                    val stopDepartures = departuresByStop[stopId] ?: emptyList()
-                    val existing = departureDao.getDeparturesForStop(stopId)
+                    for (stopId in stopIds) {
+                        if (isStopped) break
+                        if (stopId in result.stopErrors) continue
+                        val stopDepartures = departuresByStop[stopId] ?: emptyList()
+                        val existing = departureDao.getDeparturesForStop(stopId)
 
-                    if (stopDepartures.isEmpty()) {
-                        if (existing.isNotEmpty()) {
-                            departureDao.deleteDeparturesForStop(stopId)
-                        }
-                    } else {
-                        val existingSignature = existing.map { it.id to it.departureTimestamp }.toSet()
-                        val newSignature = stopDepartures.map { it.id to it.departureTimestamp }.toSet()
-                        if (existingSignature != newSignature) {
-                            departureDao.upsertDepartures(stopDepartures)
-                            departureDao.deleteStaleRowsForStop(stopId, stopDepartures.map { it.id })
+                        if (stopDepartures.isEmpty()) {
+                            if (existing.isNotEmpty()) {
+                                departureDao.deleteDeparturesForStop(stopId)
+                            }
+                        } else {
+                            val existingSignature = existing.map { it.id to it.departureTimestamp }.toSet()
+                            val newSignature = stopDepartures.map { it.id to it.departureTimestamp }.toSet()
+                            if (existingSignature != newSignature) {
+                                departureDao.upsertDepartures(stopDepartures)
+                                departureDao.deleteStaleRowsForStop(stopId, stopDepartures.map { it.id })
+                            }
                         }
                     }
-                }
 
-                if (isStopped) return@forEach
-                val updatedConfigs = configDao.getAllConfigs()
-                val deduplicatedForSnapshots = getDeduplicatedConfigs(updatedConfigs)
+                    if (isStopped) return@forEach
+                    val updatedConfigs = configDao.getAllConfigs()
+                    val deduplicatedForSnapshots = getDeduplicatedConfigs(updatedConfigs)
 
-                for (config in agencyConfigs) {
-                    if (isStopped) break
-                    val stopException = result.stopErrors[config.stopId]
-                    if (stopException != null) {
-                        val error = TransitError.fromException(stopException)
+                    for (config in agencyConfigs) {
+                        if (isStopped) break
+                        val stopException = result.stopErrors[config.stopId]
+                        if (stopException != null) {
+                            val error = TransitError.fromException(stopException)
+                            val current = configDao.getConfig(config.widgetId) ?: continue
+                            if (current.lastFetchedAt > config.lastFetchedAt) continue
+                            configDao.updateFreshness(config.widgetId, current.lastFetchedAt, error.label)
+                        } else {
+                            configDao.updateFreshness(config.widgetId, fetchedAt, null)
+                        }
+                        settle(config.widgetId)
+
+                        if (deduplicatedForSnapshots.any { it.widgetId == config.widgetId }) {
+                            try {
+                                val latestConfig = configDao.getConfig(config.widgetId)
+                                if (latestConfig != null) {
+                                    val deps = departureDao.getDeparturesForStop(latestConfig.stopId)
+                                    val isGlobalActive = goModeManager.isGoModeActive
+                                    val isTarget = isGlobalActive && latestConfig.widgetId == activeGoModeWidgetId
+                                    val snapshot = buildSnapshot(
+                                        config = latestConfig,
+                                        departures = deps,
+                                        goModeActive = isTarget,
+                                        goModeExpiresAt = goModeManager.goModeExpiresAt,
+                                        goModeTarget = isTarget
+                                    )
+                                    pusher.pushSnapshot(snapshot, isFetchResult = true)
+                                }
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                            }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    val error = TransitError.fromException(e)
+                    val updatedConfigs = configDao.getAllConfigs()
+                    val deduplicatedForSnapshots = getDeduplicatedConfigs(updatedConfigs)
+
+                    for (config in agencyConfigs) {
+                        if (isStopped) break
                         val current = configDao.getConfig(config.widgetId) ?: continue
                         if (current.lastFetchedAt > config.lastFetchedAt) continue
                         configDao.updateFreshness(config.widgetId, current.lastFetchedAt, error.label)
-                    } else {
-                        configDao.updateFreshness(config.widgetId, fetchedAt, null)
-                    }
-                    TransitWidget.updateWidget(context, manager, config.widgetId)
+                        settle(config.widgetId)
 
-                    if (deduplicatedForSnapshots.any { it.widgetId == config.widgetId }) {
-                        try {
-                            val latestConfig = configDao.getConfig(config.widgetId)
-                            if (latestConfig != null) {
-                                val deps = departureDao.getDeparturesForStop(latestConfig.stopId)
-                                val isGlobalActive = goModeManager.isGoModeActive
-                                val isTarget = isGlobalActive && latestConfig.widgetId == activeGoModeWidgetId
-                                val snapshot = buildSnapshot(
-                                    config = latestConfig,
-                                    departures = deps,
-                                    goModeActive = isTarget,
-                                    goModeExpiresAt = goModeManager.goModeExpiresAt,
-                                    goModeTarget = isTarget
-                                )
-                                pusher.pushSnapshot(snapshot, isFetchResult = true)
+                        if (deduplicatedForSnapshots.any { it.widgetId == config.widgetId }) {
+                            try {
+                                val latestConfig = configDao.getConfig(config.widgetId)
+                                if (latestConfig != null) {
+                                    val deps = departureDao.getDeparturesForStop(latestConfig.stopId)
+                                    val isGlobalActive = goModeManager.isGoModeActive
+                                    val isTarget = isGlobalActive && latestConfig.widgetId == activeGoModeWidgetId
+                                    val snapshot = buildSnapshot(
+                                        config = latestConfig,
+                                        departures = deps,
+                                        goModeActive = isTarget,
+                                        goModeExpiresAt = goModeManager.goModeExpiresAt,
+                                        goModeTarget = isTarget
+                                    )
+                                    pusher.pushSnapshot(snapshot, isFetchResult = true)
+                                }
+                            } catch (e2: Exception) {
+                                e2.printStackTrace()
                             }
-                        } catch (e: Exception) {
-                            e.printStackTrace()
                         }
                     }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                val error = TransitError.fromException(e)
-                val updatedConfigs = configDao.getAllConfigs()
-                val deduplicatedForSnapshots = getDeduplicatedConfigs(updatedConfigs)
-
-                for (config in agencyConfigs) {
-                    if (isStopped) break
-                    val current = configDao.getConfig(config.widgetId) ?: continue
-                    if (current.lastFetchedAt > config.lastFetchedAt) continue
-                    configDao.updateFreshness(config.widgetId, current.lastFetchedAt, error.label)
-                    TransitWidget.updateWidget(context, manager, config.widgetId)
-
-                    if (deduplicatedForSnapshots.any { it.widgetId == config.widgetId }) {
-                        try {
-                            val latestConfig = configDao.getConfig(config.widgetId)
-                            if (latestConfig != null) {
-                                val deps = departureDao.getDeparturesForStop(latestConfig.stopId)
-                                val isGlobalActive = goModeManager.isGoModeActive
-                                val isTarget = isGlobalActive && latestConfig.widgetId == activeGoModeWidgetId
-                                val snapshot = buildSnapshot(
-                                    config = latestConfig,
-                                    departures = deps,
-                                    goModeActive = isTarget,
-                                    goModeExpiresAt = goModeManager.goModeExpiresAt,
-                                    goModeTarget = isTarget
-                                )
-                                pusher.pushSnapshot(snapshot, isFetchResult = true)
-                            }
-                        } catch (e2: Exception) {
-                            e2.printStackTrace()
-                        }
-                    }
+                } finally {
+                    // Covers widgets skipped above, so none is left animating.
+                    agencyConfigs.forEach { settle(it.widgetId) }
                 }
             }
+        } finally {
+            animating.toList().forEach { settle(it) }
         }
 
         try {
@@ -258,7 +263,9 @@ class FetchWorker(
             e.printStackTrace()
         }
 
-        refreshManager.updateState(RefreshState.RENDERING)
+
+        // Keep the process alive until every widget has settled.
+        settling.awaitAll()
 
         if (isGoModeOnly && goModeManager.isGoModeActive) {
             GoModeNotificationService.update(context)
@@ -274,7 +281,6 @@ class FetchWorker(
             goModeManager.goModeExpiresAt = 0L
         }
 
-        refreshManager.updateState(RefreshState.IDLE)
         return Result.success()
     }
 }

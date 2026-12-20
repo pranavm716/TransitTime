@@ -24,6 +24,7 @@ import io.github.pranavm716.transittime.data.model.DelayColorMode
 import io.github.pranavm716.transittime.data.model.Departure
 import io.github.pranavm716.transittime.data.model.DisplayMode
 import io.github.pranavm716.transittime.data.model.WidgetConfig
+import io.github.pranavm716.transittime.gomode.ActiveStrategy
 import io.github.pranavm716.transittime.gomode.InactiveStrategy
 import io.github.pranavm716.transittime.service.GoModeNotificationService
 import io.github.pranavm716.transittime.transit.AgencyRegistry
@@ -35,17 +36,13 @@ import io.github.pranavm716.transittime.wear.buildSnapshot
 import io.github.pranavm716.transittime.worker.FetchWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
-import kotlin.math.sin
 
 class TransitWidget : AppWidgetProvider() {
 
@@ -55,9 +52,7 @@ class TransitWidget : AppWidgetProvider() {
         appWidgetIds: IntArray
     ) {
         for (widgetId in appWidgetIds) {
-            CoroutineScope(Dispatchers.IO).launch {
-                updateWidget(context, appWidgetManager, widgetId)
-            }
+            CoroutineScope(Dispatchers.IO).launch { animator(context).redraw(widgetId) }
         }
     }
 
@@ -102,9 +97,7 @@ class TransitWidget : AppWidgetProvider() {
         appWidgetId: Int,
         newOptions: Bundle
     ) {
-        CoroutineScope(Dispatchers.IO).launch {
-            updateWidget(context, appWidgetManager, appWidgetId)
-        }
+        CoroutineScope(Dispatchers.IO).launch { animator(context).redraw(appWidgetId) }
     }
 
     companion object {
@@ -130,27 +123,48 @@ class TransitWidget : AppWidgetProvider() {
             return 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
         }
 
-        private val spinningJobs = mutableMapOf<Int, Job>()
-        private val spinStep = mutableMapOf<Int, Int>()
-        private val pulsingJobs = mutableMapOf<Int, Job>()
-        private val pulseStep = mutableMapOf<Int, Int>()
+        @Volatile
+        private var animatorInstance: RefreshAnimator? = null
 
-        fun updateWidgetAsync(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            widgetId: Int,
-            skipAnimationCleanup: Boolean = false
-        ) {
-            CoroutineScope(Dispatchers.IO).launch {
-                updateWidget(context, appWidgetManager, widgetId, skipAnimationCleanup)
+        /** Shared by everything that draws widgets or refreshes them. */
+        fun animator(context: Context): RefreshAnimator =
+            animatorInstance ?: synchronized(this) {
+                animatorInstance ?: createAnimator(context.applicationContext)
+                    .also { animatorInstance = it }
             }
+
+        private fun createAnimator(context: Context): RefreshAnimator {
+            val manager = AppWidgetManager.getInstance(context)
+            val goModeManager = GoModeManager(context)
+            return RefreshAnimator(
+                scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+                isPulse = { goModeManager.getStrategyForWidget(it).isGoModeActive },
+                play = { widgetId, pulse -> playCycle(context, manager, widgetId, pulse) },
+                render = { widgetId, pulse -> render(context, manager, widgetId, pulse) },
+            )
         }
 
-        suspend fun updateWidget(
+        /**
+         * Re-showing the flipper's only child makes the home screen replay its inAnimation once.
+         * That animation ignores the system's animation speed setting.
+         */
+        private fun playCycle(
             context: Context,
             appWidgetManager: AppWidgetManager,
             widgetId: Int,
-            skipAnimationCleanup: Boolean = false
+            pulse: Boolean
+        ) {
+            val views = RemoteViews(context.packageName, R.layout.widget_layout)
+            views.setDisplayedChild(if (pulse) R.id.vfGoModeDot else R.id.vfRefreshIcon, 0)
+            appWidgetManager.partiallyUpdateAppWidget(widgetId, views)
+        }
+
+        /** Full redraw. Call it through [animator], which keeps it in step with the animation. */
+        private suspend fun render(
+            context: Context,
+            appWidgetManager: AppWidgetManager,
+            widgetId: Int,
+            pulse: Boolean
         ) {
             val options = appWidgetManager.getAppWidgetOptions(widgetId)
             val rawHeight = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT)
@@ -166,8 +180,6 @@ class TransitWidget : AppWidgetProvider() {
             val maxRows = ((minHeight - headerDp - padDp) / rowDp).toInt().coerceAtLeast(1)
 
             val views = RemoteViews(context.packageName, R.layout.widget_layout)
-
-            val goModeManager = GoModeManager(context)
 
             val refreshIntent = Intent(context, TransitWidget::class.java).apply {
                 action = ACTION_REFRESH
@@ -199,11 +211,6 @@ class TransitWidget : AppWidgetProvider() {
                 val db = TransitDatabase.getInstance(context)
                 val config = db.widgetConfigDao().getConfig(widgetId) ?: run {
                     views.setTextViewText(R.id.tvStopName, "Not configured")
-                    if (!skipAnimationCleanup) completeRevolution(
-                        context,
-                        appWidgetManager,
-                        widgetId
-                    )
                     appWidgetManager.updateAppWidget(widgetId, views)
                     return@withContext
                 }
@@ -241,14 +248,10 @@ class TransitWidget : AppWidgetProvider() {
                 else SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date(lastFetchedAt))
 
                 applyHeader(views, config, context, minWidth, freshnessText)
-                applyFreshness(context, views, config, freshnessText)
+                applyFreshness(context, views, config, freshnessText, pulse)
                 applyDepartures(context, views, grouped, config, baseTime)
                 applyOverflow(views, overflow)
 
-                if (!skipAnimationCleanup) {
-                    completeRevolution(context, appWidgetManager, widgetId)
-                    completePulse(context, appWidgetManager, widgetId)
-                }
                 appWidgetManager.updateAppWidget(widgetId, views)
             }
         }
@@ -308,13 +311,13 @@ class TransitWidget : AppWidgetProvider() {
             context: Context,
             views: RemoteViews,
             config: WidgetConfig,
-            freshnessText: String
+            freshnessText: String,
+            pulse: Boolean
         ) {
-            val goModeManager = GoModeManager(context)
-            val strategy = goModeManager.getStrategyForWidget(config.widgetId)
+            val strategy = if (pulse) ActiveStrategy() else InactiveStrategy()
 
-            views.setViewVisibility(R.id.ivGoModeDot, strategy.dotVisibility)
-            views.setViewVisibility(R.id.ivRefreshIcon, strategy.refreshIconVisibility)
+            views.setViewVisibility(R.id.vfGoModeDot, strategy.dotVisibility)
+            views.setViewVisibility(R.id.vfRefreshIcon, strategy.refreshIconVisibility)
 
             views.setViewVisibility(R.id.tvFreshnessText, View.VISIBLE)
             views.setTextViewText(R.id.tvFreshnessText, freshnessText)
@@ -442,178 +445,20 @@ class TransitWidget : AppWidgetProvider() {
             )
         }
 
-        private const val ANIMATION_PERIOD_MS = 480L
-        private const val REFRESH_STEPS = 12
-        private const val PULSE_STEPS = 12
+        /** For taps: if a refresh is already running, this one joins it. */
+        fun triggerFetch(context: Context) = enqueueFetch(context, ExistingWorkPolicy.KEEP)
 
-        fun animateRefreshIcon(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            widgetId: Int,
-            hasError: Boolean = false
-        ) {
-            spinningJobs[widgetId]?.cancel()
+        /** For changes a running refresh may have missed: runs after it instead of joining. */
+        fun triggerFetchAfterChange(context: Context) =
+            enqueueFetch(context, ExistingWorkPolicy.APPEND_OR_REPLACE)
 
-            // Immediate partial update to sync UI state
-            val initial = RemoteViews(context.packageName, R.layout.widget_layout)
-            initial.setViewVisibility(R.id.ivGoModeDot, View.GONE)
-            initial.setViewVisibility(R.id.ivRefreshIcon, View.VISIBLE)
-            val color =
-                if (hasError) 0xFFdc3545.toInt() else context.getColor(R.color.widget_color_secondary)
-            initial.setTextColor(R.id.tvFreshnessText, color)
-
-            val refreshIntent = Intent(context, TransitWidget::class.java).apply {
-                action = ACTION_REFRESH
-                data = Uri.parse("transit://widget/$widgetId/refresh")
-                putExtra(EXTRA_WIDGET_ID, widgetId)
-            }
-            val refreshPendingIntent = PendingIntent.getBroadcast(
-                context,
-                widgetId,
-                refreshIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-            initial.setOnClickPendingIntent(R.id.llBody, refreshPendingIntent)
-
-            appWidgetManager.partiallyUpdateAppWidget(widgetId, initial)
-
-            spinningJobs[widgetId] = CoroutineScope(Dispatchers.IO).launch {
-                val stepAngle = 360f / REFRESH_STEPS
-                val stepDelay = ANIMATION_PERIOD_MS / REFRESH_STEPS
-
-                while (isActive) {
-                    val current = (spinStep[widgetId] ?: 0)
-                    val next = (current % REFRESH_STEPS) + 1
-                    spinStep[widgetId] = next
-
-                    val views = RemoteViews(context.packageName, R.layout.widget_layout)
-                    views.setFloat(R.id.ivRefreshIcon, "setRotation", stepAngle * next)
-                    appWidgetManager.partiallyUpdateAppWidget(widgetId, views)
-
-                    delay(stepDelay)
-                }
-            }
-        }
-
-        fun animateGoModeDot(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            widgetId: Int,
-            hasError: Boolean = false
-        ) {
-            pulsingJobs[widgetId]?.cancel()
-
-            // Immediate partial update to sync UI state
-            val initial = RemoteViews(context.packageName, R.layout.widget_layout)
-            initial.setViewVisibility(R.id.ivGoModeDot, View.VISIBLE)
-            initial.setViewVisibility(R.id.ivRefreshIcon, View.GONE)
-            val color = if (hasError) 0xFFdc3545.toInt() else context.getColor(R.color.accent_color)
-            initial.setTextColor(R.id.tvFreshnessText, color)
-            appWidgetManager.partiallyUpdateAppWidget(widgetId, initial)
-
-            pulsingJobs[widgetId] = CoroutineScope(Dispatchers.IO).launch {
-                val stepDelay = ANIMATION_PERIOD_MS / PULSE_STEPS
-
-                while (isActive) {
-                    for (i in 1..PULSE_STEPS) {
-                        if (!isActive) break
-                        pulseStep[widgetId] = i
-                        val t = i.toFloat() / PULSE_STEPS
-                        val scale = 1f + 0.5f * sin(Math.PI * t).toFloat()
-                        val views = RemoteViews(context.packageName, R.layout.widget_layout)
-                        views.setFloat(R.id.ivGoModeDot, "setScaleX", scale)
-                        views.setFloat(R.id.ivGoModeDot, "setScaleY", scale)
-                        appWidgetManager.partiallyUpdateAppWidget(widgetId, views)
-                        delay(stepDelay)
-                    }
-                }
-            }
-        }
-
-        private suspend fun completeRevolution(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            widgetId: Int
-        ) {
-            spinningJobs.remove(widgetId)?.cancelAndJoin()
-            val current = spinStep.remove(widgetId) ?: 0
-            if (current in 1 until REFRESH_STEPS) {
-                val stepAngle = 360f / REFRESH_STEPS
-                val stepDelay = ANIMATION_PERIOD_MS / REFRESH_STEPS
-                for (s in (current + 1)..REFRESH_STEPS) {
-                    val v = RemoteViews(context.packageName, R.layout.widget_layout)
-                    v.setFloat(R.id.ivRefreshIcon, "setRotation", stepAngle * s)
-                    appWidgetManager.partiallyUpdateAppWidget(widgetId, v)
-                    delay(stepDelay)
-                }
-            }
-        }
-
-        private suspend fun completePulse(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            widgetId: Int
-        ) {
-            pulsingJobs.remove(widgetId)?.cancelAndJoin()
-            val current = pulseStep.remove(widgetId) ?: return
-            if (current in 1 until PULSE_STEPS) {
-                val stepDelay = ANIMATION_PERIOD_MS / PULSE_STEPS
-                for (i in (current + 1)..PULSE_STEPS) {
-                    val t = i.toFloat() / PULSE_STEPS
-                    val scale = 1f + 0.5f * sin(Math.PI * t).toFloat()
-                    val v = RemoteViews(context.packageName, R.layout.widget_layout)
-                    v.setFloat(R.id.ivGoModeDot, "setScaleX", scale)
-                    v.setFloat(R.id.ivGoModeDot, "setScaleY", scale)
-                    appWidgetManager.partiallyUpdateAppWidget(widgetId, v)
-                    delay(stepDelay)
-                }
-            }
-        }
-
-        fun updateGoModeStyle(
-            context: Context,
-            appWidgetManager: AppWidgetManager,
-            widgetId: Int,
-            active: Boolean,
-            hasError: Boolean = false
-        ) {
-            val views = RemoteViews(context.packageName, R.layout.widget_layout)
-            if (active) {
-                views.setViewVisibility(R.id.ivGoModeDot, View.VISIBLE)
-                views.setViewVisibility(R.id.ivRefreshIcon, View.GONE)
-                val color =
-                    if (hasError) 0xFFdc3545.toInt() else context.getColor(R.color.accent_color)
-                views.setTextColor(R.id.tvFreshnessText, color)
-            } else {
-                views.setViewVisibility(R.id.ivGoModeDot, View.GONE)
-                views.setViewVisibility(R.id.ivRefreshIcon, View.VISIBLE)
-                val color =
-                    if (hasError) 0xFFdc3545.toInt() else context.getColor(R.color.widget_color_secondary)
-                views.setTextColor(R.id.tvFreshnessText, color)
-
-                val refreshIntent = Intent(context, TransitWidget::class.java).apply {
-                    action = ACTION_REFRESH
-                    data = Uri.parse("transit://widget/$widgetId/refresh")
-                    putExtra(EXTRA_WIDGET_ID, widgetId)
-                }
-                val refreshPendingIntent = PendingIntent.getBroadcast(
-                    context,
-                    widgetId,
-                    refreshIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                views.setOnClickPendingIntent(R.id.llBody, refreshPendingIntent)
-            }
-            appWidgetManager.partiallyUpdateAppWidget(widgetId, views)
-        }
-
-        fun triggerFetch(context: Context) {
+        private fun enqueueFetch(context: Context, policy: ExistingWorkPolicy) {
             val request = OneTimeWorkRequestBuilder<FetchWorker>()
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
                 .build()
             WorkManager.getInstance(context).enqueueUniqueWork(
                 TransitApplication.FETCH_WORK_NAME_MANUAL,
-                ExistingWorkPolicy.REPLACE,
+                policy,
                 request
             )
         }
@@ -627,29 +472,25 @@ class TransitWidget : AppWidgetProvider() {
                     AppWidgetManager.INVALID_APPWIDGET_ID
                 )
                 if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                    val goModeManager = GoModeManager(context)
-                    val appWidgetManager = AppWidgetManager.getInstance(context)
-                    val activeGoModeWidgetId = goModeManager.goModeWidgetId
+                    // Release the broadcast quickly: while it is held, Android queues further taps
+                    // instead of delivering them, and each would start a refresh of its own.
+                    val pendingResult = goAsync()
                     CoroutineScope(Dispatchers.IO).launch {
-                        val db = TransitDatabase.getInstance(context)
-                        val configDao = db.widgetConfigDao()
-                        configDao.getConfig(widgetId) ?: return@launch
-                        val allConfigs = configDao.getAllConfigs()
-                        val allIds = appWidgetManager.getAppWidgetIds(
-                            ComponentName(context, TransitWidget::class.java)
-                        )
-                        for (id in allIds) {
-                            if (goModeManager.isGoModeActive && id == activeGoModeWidgetId) continue
-                            val hasError =
-                                allConfigs.find { it.widgetId == id }?.lastErrorLabel != null
-                            InactiveStrategy().startAnimation(
-                                context,
-                                appWidgetManager,
-                                id,
-                                hasError
-                            )
+                        try {
+                            val configs = TransitDatabase.getInstance(context)
+                                .widgetConfigDao().getAllConfigs()
+                            if (configs.none { it.widgetId == widgetId }) return@launch
+                            val goModeManager = GoModeManager(context)
+                            val goModeStopId = if (goModeManager.isGoModeActive) {
+                                configs.find { it.widgetId == goModeManager.goModeWidgetId }?.stopId
+                            } else null
+                            // The Go Mode stop refreshes on its own schedule, to save API calls.
+                            configs.filter { it.stopId != goModeStopId }
+                                .forEach { animator(context).playOnce(it.widgetId) }
+                            triggerFetch(context)
+                        } finally {
+                            pendingResult.finish()
                         }
-                        triggerFetch(context)
                     }
                 }
             }
@@ -660,7 +501,6 @@ class TransitWidget : AppWidgetProvider() {
                     AppWidgetManager.INVALID_APPWIDGET_ID
                 )
                 if (widgetId != AppWidgetManager.INVALID_APPWIDGET_ID) {
-                    val appWidgetManager = AppWidgetManager.getInstance(context)
                     CoroutineScope(Dispatchers.IO).launch {
                         val db = TransitDatabase.getInstance(context)
                         val configDao = db.widgetConfigDao()
@@ -670,12 +510,7 @@ class TransitWidget : AppWidgetProvider() {
                             DisplayMode.ABSOLUTE -> DisplayMode.RELATIVE
                         }
                         configDao.upsertConfig(config.copy(displayMode = nextMode))
-                        updateWidget(
-                            context,
-                            appWidgetManager,
-                            widgetId,
-                            skipAnimationCleanup = true
-                        )
+                        animator(context).redraw(widgetId)
                         try {
                             val latestConfig = configDao.getConfig(widgetId)
                             if (latestConfig != null) {

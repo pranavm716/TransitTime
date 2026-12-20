@@ -101,8 +101,8 @@ class GoModeNotificationService : Service() {
                 val contentText = if (snapshot.errorLabel != null) {
                     "Error • ${snapshot.errorLabel} • ${soonestRow.routeName} to ${soonestRow.headsign}"
                 } else {
-                    SpannableString(soonestTime).apply {
-                        setSpan(ForegroundColorSpan(soonestColor), 0, length, 0)
+                    SpannableString("$soonestTime • ${soonestRow.headsign}").apply {
+                        setSpan(ForegroundColorSpan(soonestColor), 0, soonestTime.length, 0)
                     }
                 }
 
@@ -115,8 +115,8 @@ class GoModeNotificationService : Service() {
                         .addPart("route", Status.TextPart(soonestRow.routeName))
                         .addPart("headsign", Status.TextPart(soonestRow.headsign))
                 } else {
-                    statusBuilder.addTemplate("#time# • #headsign#")
-                        .addPart("headsign", Status.TextPart(soonestRow.headsign))
+                    // Only the time: longer text scrolls in the chip, which hides the time.
+                    statusBuilder.addTemplate("#time#")
                         .addPart("time", Status.TextPart(soonestTime))
                 }
             } else {
